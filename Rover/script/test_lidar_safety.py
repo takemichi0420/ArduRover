@@ -1,0 +1,182 @@
+"""Offline tests: python -B -m unittest discover -s Rover/script -v."""
+
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import lidar_safety as safety
+
+
+def message(kind, system=1, component=1, **fields):
+    return SimpleNamespace(get_type=lambda: kind, get_srcSystem=lambda: system,
+                           get_srcComponent=lambda: component, **fields)
+
+
+def heartbeat(mode=0, armed=False, **kwargs):
+    return message("HEARTBEAT", autopilot=3, type=10, custom_mode=mode,
+                   base_mode=1 | (128 if armed else 0), **kwargs)
+
+
+def distance(value=200, **kwargs):
+    fields = dict(id=10, orientation=0, min_distance=20, max_distance=800,
+                  current_distance=value, signal_quality=0)
+    fields.update(kwargs)
+    return message("DISTANCE_SENSOR", **fields)
+
+
+class MonitorTests(unittest.TestCase):
+    def make_monitor(self, mode=0, hold=True, armed=False):
+        monitor = safety.Monitor(1, 1, 0, hold_test=hold)
+        monitor.receive(heartbeat(mode, armed), 0)
+        return monitor
+
+    def test_threshold_and_modes(self):
+        for mode in (0, 3, 4, 6, 10, 15):
+            for value in (58, 100, 101, 800):
+                with self.subTest(mode=mode, value=value):
+                    monitor = self.make_monitor(mode)
+                    send = Mock()
+                    monitor.receive(distance(value), 0.1)
+                    monitor.tick(0.1, send)
+                    self.assertEqual(send.call_count, int(mode in (0, 3) and value <= 100))
+
+    def test_default_dry_run_never_sends_even_when_armed(self):
+        self.assertFalse(safety.parse_args([]).hold_test)
+        monitor = self.make_monitor(hold=False, armed=True)
+        send = Mock()
+        monitor.receive(distance(58), 0.1)
+        monitor.tick(0.1, send)
+        self.assertTrue(monitor.latched)
+        send.assert_not_called()
+
+    def test_timeout_before_first_reading_and_after_reading(self):
+        for received in (False, True):
+            monitor = self.make_monitor()
+            if received:
+                monitor.receive(distance(), 0)
+            send = Mock()
+            monitor.tick(0.499, send)
+            send.assert_not_called()
+            monitor.tick(0.5, send)
+            send.assert_called_once()
+
+    def test_wrong_source_sensor_and_orientation_do_not_refresh(self):
+        monitor = self.make_monitor()
+        for msg in (distance(system=2), distance(component=2),
+                    distance(id=11), distance(orientation=1)):
+            monitor.receive(msg, 0.4)
+        self.assertIsNone(monitor.last_distance)
+        send = Mock()
+        monitor.tick(0.5, send)
+        send.assert_called_once()
+
+    def test_invalid_readings_stop_immediately(self):
+        for fields in (dict(current_distance=0), dict(current_distance=19),
+                       dict(current_distance=801), dict(current_distance=65535),
+                       dict(min_distance=0), dict(min_distance=900),
+                       dict(max_distance=0), dict(signal_quality=1),
+                       dict(signal_quality=101)):
+            with self.subTest(fields=fields):
+                monitor = self.make_monitor()
+                monitor.receive(distance(**fields), 0.1)
+                send = Mock()
+                monitor.tick(0.1, send)
+                self.assertEqual(monitor.distance_fault, "invalid_distance")
+                send.assert_called_once()
+
+    def test_unknown_quality_and_covariance_are_usable(self):
+        monitor = self.make_monitor()
+        monitor.receive(distance(signal_quality=0, covariance=255), 0.1)
+        send = Mock()
+        monitor.tick(0.1, send)
+        send.assert_not_called()
+
+    def test_retries_bounded_and_latch_survives_clear(self):
+        monitor = self.make_monitor()
+        send = Mock()
+        monitor.receive(distance(58), 0)
+        for i in range(60):
+            now = i / 10
+            monitor.receive(heartbeat(), now)
+            if i:
+                monitor.receive(distance(200), now)
+            monitor.tick(now, send)
+        self.assertEqual([call.args for call in send.call_args_list], [(0,), (1,), (2,)])
+        monitor.receive(heartbeat(), 6)
+        with self.assertRaisesRegex(safety.SafetyError, "3 attempts"):
+            monitor.tick(6, send)
+        self.assertEqual(send.call_count, 3)
+
+    def test_hold_confirmation_and_no_restart(self):
+        monitor = self.make_monitor()
+        send = Mock()
+        monitor.receive(distance(58), 0)
+        monitor.tick(0, send)
+        monitor.receive(heartbeat(4, system=2), 0.1)
+        self.assertFalse(monitor.confirmed)
+        monitor.receive(message("COMMAND_ACK", command=176, result=0), 0.2)
+        self.assertFalse(monitor.confirmed)
+        monitor.receive(heartbeat(4), 1)
+        self.assertTrue(monitor.confirmed)
+        for now in range(2, 20):
+            monitor.receive(heartbeat(4), now)
+            monitor.receive(distance(200), now)
+            monitor.tick(now, send)
+        send.assert_called_once()
+        self.assertTrue(monitor.latched)
+        with self.assertRaisesRegex(safety.SafetyError, "overridden"):
+            monitor.receive(heartbeat(0), 20)
+
+    def test_arm_and_heartbeat_loss_interlocks(self):
+        with self.assertRaisesRegex(safety.SafetyError, "ARM"):
+            self.make_monitor(armed=True)
+        monitor = self.make_monitor()
+        with self.assertRaisesRegex(safety.SafetyError, "ARM"):
+            monitor.receive(heartbeat(armed=True), 1)
+        monitor = self.make_monitor()
+        monitor.receive(heartbeat(system=2), 2.9)
+        with self.assertRaisesRegex(safety.SafetyError, "HEARTBEAT lost"):
+            monitor.tick(3, Mock())
+
+    def test_fc_identity(self):
+        self.assertTrue(safety.is_target_heartbeat(heartbeat()))
+        self.assertFalse(safety.is_target_heartbeat(heartbeat(), 2))
+        self.assertFalse(safety.is_target_heartbeat(heartbeat(component=42)))
+        hb = heartbeat()
+        hb.type = 6  # GCS
+        self.assertFalse(safety.is_target_heartbeat(hb))
+
+    def test_runtime_wire_commands(self):
+        connection = Mock()
+        connection.recv_match.side_effect = [heartbeat(), distance(58), heartbeat(4),
+                                            distance(200), KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            safety.run(connection, safety.parse_args(["--hold-test"]), clock=lambda: 0)
+        calls = connection.mav.command_long_send.call_args_list
+        self.assertEqual([c.args for c in calls], [
+            (1, 1, 511, 0, 132, 100000, 0, 0, 0, 0, 0),
+            (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0)])
+
+    def test_runtime_dry_run_only_requests_telemetry(self):
+        connection = Mock()
+        connection.recv_match.side_effect = [heartbeat(armed=True), distance(58),
+                                            KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            safety.run(connection, safety.parse_args([]), clock=lambda: 0)
+        self.assertEqual(connection.mav.command_long_send.call_count, 1)
+        self.assertEqual(connection.mav.command_long_send.call_args.args[2], 511)
+
+    def test_close_on_interrupt_and_usb_failure(self):
+        for error, result in ((KeyboardInterrupt(), 0), (OSError("USB disconnected"), 1)):
+            connection = Mock()
+            mavutil = Mock()
+            mavutil.mavlink_connection.return_value = connection
+            with patch.dict(sys.modules, {"pymavlink": SimpleNamespace(mavutil=mavutil)}):
+                with patch.object(safety, "run", side_effect=error):
+                    self.assertEqual(safety.main([]), result)
+            connection.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
