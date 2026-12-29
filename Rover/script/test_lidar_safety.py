@@ -1,6 +1,8 @@
 """Offline tests: python -B -m unittest discover -s Rover/script -v."""
 
 import sys
+import contextlib
+import io
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -176,6 +178,137 @@ class MonitorTests(unittest.TestCase):
                 with patch.object(safety, "run", side_effect=error):
                     self.assertEqual(safety.main([]), result)
             connection.close.assert_called_once()
+
+
+class ArmedHoldTests(unittest.TestCase):
+    def monitor(self, mode=0):
+        monitor = safety.Monitor(1, 1, 0, armed_hold_test=True)
+        monitor.receive(heartbeat(mode), 0)
+        monitor.receive(heartbeat(mode, armed=True), 0.1)
+        return monitor
+
+    def test_modes_explicit_and_mutually_exclusive(self):
+        self.assertFalse(safety.parse_args([]).armed_hold_test)
+        self.assertTrue(safety.parse_args(["--armed-hold-test"]).armed_hold_test)
+        for option in ("--dry-run", "--hold-test"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    safety.parse_args(["--armed-hold-test", option])
+        with self.assertRaises(ValueError):
+            safety.Monitor(1, 1, 0, hold_test=True, armed_hold_test=True)
+
+    def test_armed_start_rejected_without_sending(self):
+        connection = Mock()
+        connection.recv_match.return_value = heartbeat(armed=True)
+        with self.assertRaisesRegex(safety.SafetyError, "Start.*DISARMED"):
+            safety.run(connection, safety.parse_args(["--armed-hold-test"]),
+                       clock=lambda: 0)
+        connection.mav.command_long_send.assert_not_called()
+
+    def test_obstacle_invalid_and_timeout_while_armed(self):
+        for mode in (0, 3):
+            for sample in (distance(58), distance(100), distance(0), None):
+                with self.subTest(mode=mode, sample=sample):
+                    monitor = self.monitor(mode)
+                    monitor.receive(distance(101), 0.1)
+                    send = Mock()
+                    monitor.tick(0.1, send)
+                    send.assert_not_called()
+                    if sample is not None:
+                        monitor.receive(sample, 0.2)
+                    monitor.tick(0.7 if sample is None else 0.2, send)
+                    send.assert_called_once_with(0)
+
+    def test_disarmed_fault_also_requests_hold(self):
+        monitor = safety.Monitor(1, 1, 0, armed_hold_test=True)
+        monitor.receive(heartbeat(), 0)
+        monitor.receive(distance(58), 0.1)
+        send = Mock()
+        monitor.tick(0.1, send)
+        send.assert_called_once_with(0)
+
+    def test_other_modes_and_sources(self):
+        for mode in (4, 6, 10, 15):
+            monitor = self.monitor(mode)
+            monitor.receive(distance(58), 0.2)
+            send = Mock()
+            monitor.tick(0.2, send)
+            send.assert_not_called()
+        monitor = self.monitor()
+        monitor.receive(distance(200), 0.1)
+        for msg in (distance(58, system=2), distance(58, component=2),
+                    distance(58, id=11), distance(58, orientation=1)):
+            monitor.receive(msg, 0.2)
+        send = Mock()
+        monitor.tick(0.2, send)
+        send.assert_not_called()
+
+    def test_runtime_only_sends_interval_and_hold(self):
+        connection = Mock()
+        connection.recv_match.side_effect = [
+            heartbeat(), distance(200), heartbeat(armed=True), distance(58),
+            message("COMMAND_ACK", command=176, result=0),
+            heartbeat(4, armed=True), distance(200), heartbeat(4),
+            KeyboardInterrupt(),
+        ]
+        with self.assertRaises(KeyboardInterrupt):
+            safety.run(connection, safety.parse_args(["--armed-hold-test"]),
+                       clock=lambda: 0)
+        self.assertEqual([c.args for c in connection.mav.command_long_send.call_args_list], [
+            (1, 1, 511, 0, 132, 100000, 0, 0, 0, 0, 0),
+            (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0)])
+
+    def test_retry_budget_survives_disarm_and_clear(self):
+        monitor = self.monitor()
+        monitor.receive(distance(58), 0.1)
+        send = Mock()
+        monitor.tick(0.1, send)
+        for now, armed in ((1, False), (2.2, True), (3, False), (4.3, True)):
+            monitor.receive(heartbeat(armed=armed), now)
+            monitor.receive(distance(200), now)
+            monitor.tick(now, send)
+        self.assertEqual([c.args for c in send.call_args_list], [(0,), (1,), (2,)])
+        monitor.receive(heartbeat(armed=True), 6.4)
+        with self.assertRaisesRegex(safety.SafetyError, "3 attempts"):
+            monitor.tick(6.4, send)
+        self.assertEqual(send.call_count, 3)
+
+    def test_confirmation_and_no_restart(self):
+        monitor = self.monitor()
+        monitor.receive(distance(58), 0.1)
+        send = Mock()
+        monitor.tick(0.1, send)
+        monitor.receive(message("COMMAND_ACK", command=176, result=0), 0.2)
+        monitor.receive(heartbeat(4, armed=True, system=2), 0.3)
+        self.assertFalse(monitor.confirmed)
+        monitor.receive(heartbeat(4, armed=True), 0.4)
+        self.assertTrue(monitor.confirmed)
+        for now in range(1, 10):
+            monitor.receive(heartbeat(4, armed=True), now)
+            monitor.receive(distance(200), now)
+            monitor.tick(now, send)
+        send.assert_called_once()
+        self.assertTrue(monitor.latched)
+        with self.assertRaisesRegex(safety.SafetyError, "overridden"):
+            monitor.receive(heartbeat(armed=True), 10)
+
+    def test_heartbeat_loss_blocks_commands(self):
+        monitor = self.monitor()
+        send = Mock()
+        with self.assertRaisesRegex(safety.SafetyError, "HEARTBEAT lost"):
+            monitor.tick(3.2, send)
+        send.assert_not_called()
+
+    def test_close_on_interrupt_and_usb_failure_in_armed_mode(self):
+        for error, result in ((KeyboardInterrupt(), 0), (OSError("USB disconnected"), 1)):
+            connection = Mock()
+            mavutil = Mock()
+            mavutil.mavlink_connection.return_value = connection
+            with patch.dict(sys.modules, {"pymavlink": SimpleNamespace(mavutil=mavutil)}):
+                with patch.object(safety, "run", side_effect=error):
+                    self.assertEqual(safety.main(["--armed-hold-test"]), result)
+            connection.close.assert_called_once()
+            connection.mav.command_long_send.assert_not_called()
 
 
 if __name__ == "__main__":

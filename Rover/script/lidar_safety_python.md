@@ -1,4 +1,4 @@
-# Python版 LiDAR安全監視（DISARM制御試験用）
+# Python版 LiDAR安全監視（DISARM試験・車輪を浮かせたARM試験用）
 
 対象構成は Pixhawk 2.4.8 / ArduRover 4.7.1、Pi Zero 2 W / Raspbian 13
 （trixie）、TF-Luna。既存Lua版・パラメータファイル・FC本体は変更しない。
@@ -31,13 +31,20 @@
   Ctrl+Cを含む終了時に接続を閉じる。自動ARM・自動再発進・モード復元はしない。
 - Dry-runが既定。Dry-runでも10Hz配信要求は送るが、モード変更は送らない。
   `--hold-test` は起動時・実行中ともDISARM必須。ARMを検出すると終了する。
-  本版にARM中の実走行制御を有効化するオプションはない。
+  `--armed-hold-test` はDISARMで起動後、手動ARMしても監視を継続する。
+  起動時にすでにARM済みならコマンドを送らずエラー終了する。
+  3モードのオプションは同時指定不可。ARM対応もMANUAL/STEERINGのみ制御する。
+  ARM前の障害物・途絶・無効値でもHOLD要求するため、異常があればARMせず調査する。
 
 **Piの電源断、フリーズ、USB通信断に対する停止はPythonだけでは保証できない。**
-HEARTBEATに基づくDISARM確認にも通信遅延があるため、試験中はARMしないこと。
+HEARTBEATに基づくDISARM確認にも通信遅延がある。DISARM限定試験ではARMしないこと。
+ARM対応モードでも自動ARM/DISARM・スロットル指示は送らない。
+**HOLD確認は車輪の停止確認ではない。Ctrl+Cや異常終了もモーター停止操作ではない。**
+操作者が停止・DISARMを確認してから終了すること。HOLDの外部上書きを阻止しない。
 DISTANCE_SENSORにはLua APIと同じセンサー状態がない。受信の継続はセンサー内部の
 測定更新を保証しない。FCが古い値を再送し続ける故障はこの受信途絶監視では検出できない。
-本版のHOLD試験は車輪が動かない状態で実施し、停止距離や走行時の安全性の保証に使わない。
+DISARM試験は車輪が動かない状態で、ARM試験は車輪を浮かせ車体を固定して実施する。
+これらの試験を停止距離や接地走行の安全性の保証に使わない。
 USBポートは他のプロセスと共有せず、既存Luaや他の制御との干渉も確認する。
 
 ## Raspberry Piで手動実行
@@ -59,7 +66,7 @@ git log -1 --oneline
 
 ```bash
 python3 -m venv ~/.venvs/rover-lidar
-~/.venvs/rover-lidar/bin/python -m pip install pymavlink
+~/.venvs/rover-lidar/bin/python -m pip install pymavlink pyserial
 source ~/.venvs/rover-lidar/bin/activate
 ```
 
@@ -94,6 +101,39 @@ RSSはKiB、psのCPU値は起動後の平均。瞬時負荷はtopで確認する
 vcgencmdがない場合は `cat /sys/class/thermal/thermal_zone0/temp`（ミリ℃）。
 今回のWindows検証でPiのCPU使用率・温度・メモリは測定していない。
 
+## 車輪を浮かせたARM対応試験
+
+このモードはローカル模擬試験のみで、ARM中の実機停止は未検証。
+既存版のDISARMでのHOLD成功は、ARM中の車輪停止を保証しない。
+Piの高温と過去の受信途絶の原因は未解決。冷却と単独USB接続を確認してから実施する。
+
+1. 放熱対策を行い、車輪が接地しないよう車体を固定する。回転部に触れずに
+   駆動電源を遮断できるよう準備し、スロットルはニュートラルにする。
+2. Dry-run・計測コードなど同じUSBを開くプログラムを終了する。
+   `fuser -v /dev/ttyACM0` で使用者がいないことを確認する。
+3. DISARMのまま手動でMANUALにし、前方100cm以内を空けて下記コマンドを実行する。
+4. `ARMED HOLD TEST active`、`mode=0 armed=False fault=none stop_latched=False`
+   を確認する。初期表示だけでは受信確認にならないため、少なくとも数秒待ち、
+   `distance_timeout`等の異常やHOLD要求が出ないことを確認する。
+5. 操作者が手動ARMし、`mode=0 armed=True` を確認して低いスロットルで空転させる。
+   障害物は回転部に近づかずLiDARの前方100cm以内へ置く。
+6. `HOLD confirmed by target HEARTBEAT` と `mode=4`、実際の車輪停止を確認する。
+   止まらない場合は独立した停止手段を使い、再送やログ待ちで回転を続けない。
+7. スロットルをニュートラルにし、障害物除去後もHOLD・停止が続くことを確認する。
+   手動DISARMして `armed=False` を確認した後、Ctrl+Cで監視を終了する。
+   再試験はDISARMからやり直す。ARM中にHOLDをMANUALへ戻さない。
+
+今回確認済みのPiの配置・仮想環境を使う例:
+
+```bash
+cd ~/GitHub/workshop
+source ~/mavenv/bin/activate
+python Rover/script/lidar_safety.py --armed-hold-test
+```
+
+停止閾値100cm、途絶500ms、2秒間隔・最大3回のHOLD要求は従来と同じ。
+HOLD要求が失敗したまま終了する場合も、自動DISARMや強制モーター停止は行わない。
+
 ## ローカル検証
 
 ```bash
@@ -104,9 +144,11 @@ git diff --check
 標準ライブラリだけで模擬距離、500ms境界、対象モード、無効値、送信元の除外、
 DISARM制限、HEARTBEAT途絶、送信回数上限、HOLD確認、自動再発進なし、
 MAVLinkコマンド引数、Dry-run、終了時closeを確認する。
-実際のシリアル通信、pymavlinkによる符号化、10Hz配信、停止遅延、実車のHOLD移行、
-Raspbian上の動作と長時間負荷は未検証。ユーザー提供の既存実機試験結果は
-この新規ファイルでの試験結果ではない。
+ARM対応追加では、モード排他、ARM済み起動の拒否、手動ARM後の障害物・無効値・途絶、
+対象外モード/送信元、再送上限、HEARTBEAT確認、ARM/DISARM指示を送らないことも確認する。
+既存版についてはユーザーがPiで模擬試験13件、DISARMのMANUALからHOLDへの切替、
+障害物除去後のHOLD維持を確認済み。受信途絶の報告もあり、原因は未特定。
+今回追加したARM対応版の実機動作、車輪停止時間、接地走行、長時間信頼性は未検証。
 
 参照仕様:
 - [MAVLink DISTANCE_SENSOR](https://mavlink.io/en/messages/common.html#DISTANCE_SENSOR)

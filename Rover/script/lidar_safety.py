@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """USB LiDAR monitor. Default: dry-run. --hold-test is DISARM-only.
+--armed-hold-test allows manual arming AFTER starting this monitor DISARMED.
 
 Not an independent failsafe: Pi power loss, freezing or USB loss can prevent
 stopping. No ARM command, throttle override or automatic restart is sent.
@@ -24,10 +25,14 @@ class Monitor:
     """Pure state machine; monotonic seconds and MAVLink messages are injected."""
 
     def __init__(self, system, component, started, hold_test=False,
-                 timeout=0.5, heartbeat_timeout=3.0):
+                 timeout=0.5, heartbeat_timeout=3.0, armed_hold_test=False):
         self.system, self.component = system, component
         self.started = started
+        if hold_test and armed_hold_test:
+            raise ValueError("Choose one HOLD test mode")
         self.hold_test = hold_test
+        self.armed_hold_test = armed_hold_test
+        self.control_enabled = hold_test or armed_hold_test
         self.timeout, self.heartbeat_timeout = timeout, heartbeat_timeout
         self.mode = None
         self.armed = None
@@ -49,6 +54,9 @@ class Monitor:
                 raise SafetyError("Target is no longer an ArduPilot ground rover")
             if not msg.base_mode & CUSTOM_MODE:
                 raise SafetyError("Target heartbeat lacks custom-mode flag")
+            if (self.armed_hold_test and self.last_heartbeat is None
+                    and msg.base_mode & ARMED):
+                raise SafetyError("Start armed HOLD test DISARMED; arm manually later")
             self.last_heartbeat = now
             self.mode = msg.custom_mode
             self.armed = bool(msg.base_mode & ARMED)
@@ -87,16 +95,16 @@ class Monitor:
         if status != self.last_status:
             LOG.info("mode=%s armed=%s fault=%s stop_latched=%s%s",
                      self.mode, self.armed, fault or "none", self.latched,
-                     " [DRY-RUN: no mode command]" if not self.hold_test else "")
+                     " [DRY-RUN: no mode command]" if not self.control_enabled else "")
             self.last_status = status
-        if (not self.hold_test or not self.latched or self.confirmed
+        if (not self.control_enabled or not self.latched or self.confirmed
                 or self.mode == HOLD):
             return
         if self.mode not in (MANUAL, STEERING):
             if self.attempts:
                 raise SafetyError("Mode left MANUAL/STEERING before HOLD confirmation")
             return
-        if self.armed is not False:
+        if not self.armed_hold_test and self.armed is not False:
             raise SafetyError("DISARM not confirmed")
         # Three attempts per process, spaced by two seconds. Never reset on clear.
         if self.last_send is not None and now - self.last_send < 2.0:
@@ -132,8 +140,13 @@ def run(connection, args, clock=time.monotonic):
              system, component)
     started = clock()
     monitor = Monitor(system, component, started, args.hold_test,
-                      args.timeout_ms / 1000.0)
-    monitor.receive(hb, started)  # Check DISARM before sending any command.
+                      args.timeout_ms / 1000.0,
+                      armed_hold_test=args.armed_hold_test)
+    monitor.receive(hb, started)  # Both control tests must start DISARMED.
+    if args.armed_hold_test:
+        LOG.warning("ARMED HOLD TEST active: manual ARM allowed; "
+                    "HOLD commands enabled in MANUAL/STEERING; "
+                    "Ctrl+C does NOT stop motors or DISARM")
 
     def command(number, confirmation, *params):
         connection.mav.command_long_send(system, component, number, confirmation, *params)
@@ -172,6 +185,8 @@ def parse_args(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="default; no mode commands")
     modes.add_argument("--hold-test", action="store_true", help="DISARM-only HOLD test")
+    modes.add_argument("--armed-hold-test", action="store_true",
+                       help="wheels-raised test; start DISARMED, then manual ARM allowed")
     parser.add_argument("--device", default="/dev/ttyACM0")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--target-system", type=int, help="optional expected FC system ID")
@@ -198,7 +213,7 @@ def main(argv=None):
             dialect="ardupilotmega", autoreconnect=False)
         run(connection, args)
     except KeyboardInterrupt:
-        LOG.info("Stopped by operator; no mode restore or ARM sent")
+        LOG.warning("Monitor stopped by operator; no HOLD, DISARM or mode restore sent")
         return 0
     except Exception as exc:
         LOG.error("Monitor stopped: %s. Stopping cannot be guaranteed.", exc)
