@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""USB LiDAR monitor. Default: dry-run. --hold-test is DISARM-only.
+"""LiDAR monitor via MAVProxy UDP 14551 (or explicit USB --device).
+Default: dry-run. --hold-test is DISARM-only.
 --armed-hold-test allows manual arming AFTER starting this monitor DISARMED.
 
 Not an independent failsafe: Pi power loss, freezing or USB loss can prevent
@@ -187,7 +188,9 @@ def parse_args(argv=None):
     modes.add_argument("--hold-test", action="store_true", help="DISARM-only HOLD test")
     modes.add_argument("--armed-hold-test", action="store_true",
                        help="wheels-raised test; start DISARMED, then manual ARM allowed")
-    parser.add_argument("--device", default="/dev/ttyACM0")
+    parser.add_argument("--device", default="udpin:127.0.0.1:14551",
+                        help="MAVLink endpoint (default: udpin:127.0.0.1:14551); "
+                             "use /dev/ttyACM0 for exclusive direct USB")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--target-system", type=int, help="optional expected FC system ID")
     parser.add_argument("--timeout-ms", type=int, default=500)
@@ -203,6 +206,7 @@ def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     LOG.warning("Pi power loss/freeze or USB loss can prevent stopping; no automatic restart")
+    LOG.info("MAVLink endpoint: %s", args.device)
     # Set before importing pymavlink; keep unit tests dependency-free.
     os.environ["MAVLINK20"] = "1"
     connection = None

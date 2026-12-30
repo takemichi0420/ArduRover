@@ -1264,7 +1264,7 @@ RC_PRIORITY_ACTIVE_LOW = _env_bool("RC_PRIORITY_ACTIVE_LOW", DEFAULT_RC_PRIORITY
 
 
 mav = MavlinkService(
-    connection_string=os.getenv("MAVLINK_CONNECTION", "udpin:127.0.0.1:14550")
+    connection_string=os.getenv("MAVLINK_CONNECTION", "udpin:127.0.0.1:14552")
 )
 video_hub = VideoHub()
 network_manager = NetworkManagerService(

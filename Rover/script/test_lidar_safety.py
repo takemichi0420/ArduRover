@@ -28,6 +28,21 @@ def distance(value=200, **kwargs):
 
 
 class MonitorTests(unittest.TestCase):
+    def test_connection_defaults_to_lidar_udp_and_allows_direct_usb(self):
+        for argv, endpoint in (([], "udpin:127.0.0.1:14551"),
+                               (["--device", "/dev/ttyACM0"], "/dev/ttyACM0")):
+            with self.subTest(endpoint=endpoint):
+                connection = Mock()
+                mavutil = Mock()
+                mavutil.mavlink_connection.return_value = connection
+                with patch.dict(sys.modules, {"pymavlink": SimpleNamespace(mavutil=mavutil)}):
+                    with patch.object(safety, "run", side_effect=KeyboardInterrupt()):
+                        self.assertEqual(safety.main(argv), 0)
+                mavutil.mavlink_connection.assert_called_once_with(
+                    endpoint, baud=115200, source_system=255, source_component=191,
+                    dialect="ardupilotmega", autoreconnect=False)
+                connection.close.assert_called_once()
+
     def make_monitor(self, mode=0, hold=True, armed=False):
         monitor = safety.Monitor(1, 1, 0, hold_test=hold)
         monitor.receive(heartbeat(mode, armed), 0)

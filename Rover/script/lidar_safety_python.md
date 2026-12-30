@@ -5,7 +5,9 @@
 
 ## 動作
 
-- USB `/dev/ttyACM0`、115200、MAVLink 2、pymavlinkを使用する。
+- 既定接続先は `udpin:127.0.0.1:14551`。MAVProxy経由でMAVLink 2を受信する。
+  backendはUDP 14552、Mission PlannerはUDP 14550を使用する。
+  USB直接接続は `--device /dev/ttyACM0` を明示する（115200）。
 - 最長10秒待ち、ArduPilot（autopilot=3）、地上Rover（type=10）、
   component=1のHEARTBEATで対象を決定する。以降は同じsystem/componentだけを処理。
   `--target-system N` で期待するsystem IDを指定できる。
@@ -47,6 +49,88 @@ DISARM試験は車輪が動かない状態で、ARM試験は車輪を浮かせ�
 これらの試験を停止距離や接地走行の安全性の保証に使わない。
 USBポートは他のプロセスと共有せず、既存Luaや他の制御との干渉も確認する。
 
+## MAVProxy経由の接続
+
+USBを開くのはMAVProxy 1プロセスのみ。LiDAR監視はUDP 14551、backendはUDP 14552で
+受信する。従来backendに指定していた14551はLiDAR専用へ変更した。
+**引数を省略したLiDAR監視はUSBを開かず、UDP 14551を待ち受ける。**
+MAVProxyが起動していなければ対象HEARTBEATを受信できず終了する。
+
+DISARM状態で、旧Dry-run・計測コード・既存MAVProxyを終了してから開始する。
+backendの旧14551設定も下記の方法で14552へ移行する。
+`ss -lunp` でポートの使用者、`fuser -v /dev/ttyACM0` でUSBの使用者を確認する。
+
+Piターミナル1（`mavenv`にMAVProxy導入済みの場合）:
+
+```bash
+source ~/mavenv/bin/activate
+mkdir -p ~/mavproxy-test
+cd ~/mavproxy-test
+MAVLINK20=1 python3 -m MAVProxy.mavproxy \
+  --master=/dev/ttyACM0 \
+  --baudrate=115200 \
+  --mavversion=2.0 \
+  --streamrate=-1 \
+  --out=udp:127.0.0.1:14551 \
+  --out=udp:127.0.0.1:14552 \
+  --out=udp:100.113.12.10:14550 \
+  --cmd="set mavfwd true; set mavfwd_rate false"
+```
+
+`100.113.12.10` はユーザーが以前使用したWindows側IP。現在のPCアドレスと到達性を
+確認して必要なら置き換える。Mission PlannerではUDP 14550で接続する。
+MAVProxyは動かしたままにし、別のPiターミナルでLiDARを起動する。
+
+```bash
+cd ~/GitHub/workshop
+source ~/mavenv/bin/activate
+python Rover/script/lidar_safety.py --dry-run
+```
+
+`--device udpin:127.0.0.1:14551` を明示しても同じ。
+この経路でも10Hz受信、DISARMでのHOLD切替、CPU負荷・温度を確認してからARM試験へ進む。
+MAVProxy停止時にもHOLD送信は保証できない。中継経由の実機動作は未検証。
+
+### 既存backendサービスの移行
+
+リポジトリの `Rover/backend/rover-backend.service` は14552へ変更済み。
+ただし **git pullだけでは `/etc/systemd/system` の導入済みサービスは更新されない。**
+Piで操作者が以下を確認する（CodexからPiでは実行していない）。
+
+```bash
+systemctl cat rover-backend.service
+systemctl show rover-backend.service -p Environment
+```
+
+旧14551が設定されていれば、DISARM・監視停止中に既存設定を維持したまま
+`sudo systemctl edit rover-backend.service` で以下の上書き設定を保存する。
+
+```ini
+[Service]
+Environment=MAVLINK_CONNECTION=udpin:127.0.0.1:14552
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart rover-backend.service
+systemctl show rover-backend.service -p Environment
+```
+
+手動backend起動時も `MAVLINK_CONNECTION=udpin:127.0.0.1:14552` を指定する。
+環境変数が未指定ならコードの既定値14552が使われる。既存環境変数の14551は
+コードの既定値より優先されるため、必ず確認する。
+既存MAVProxyサービスを使う場合は二重起動せず、その転送先にも14551/14552の両方を設定する。
+
+### USB直接接続を使う場合
+
+MAVProxyや他のUSB利用者を終了してから次を実行する。
+
+```bash
+python Rover/script/lidar_safety.py --device /dev/ttyACM0 --dry-run
+```
+
+USB直接接続とMAVProxy中継は同時使用しない。
+
 ## Raspberry Piで手動実行
 
 PowerShellからのSSH接続はユーザーが行う。以下は接続後のPi上で実行する。
@@ -70,7 +154,7 @@ python3 -m venv ~/.venvs/rover-lidar
 source ~/.venvs/rover-lidar/bin/activate
 ```
 
-Dry-run（オプション省略時も同じ）:
+Dry-run（オプション省略時も同じ、事前にMAVProxyを起動）:
 
 ```bash
 python Rover/script/lidar_safety.py --dry-run
@@ -109,8 +193,9 @@ Piの高温と過去の受信途絶の原因は未解決。冷却と単独USB接
 
 1. 放熱対策を行い、車輪が接地しないよう車体を固定する。回転部に触れずに
    駆動電源を遮断できるよう準備し、スロットルはニュートラルにする。
-2. Dry-run・計測コードなど同じUSBを開くプログラムを終了する。
-   `fuser -v /dev/ttyACM0` で使用者がいないことを確認する。
+2. Dry-run・計測コードなど別のLiDAR受信プログラムを終了する。
+   中継時はMAVProxyだけがUSBを開き、14551をほかのプログラムが使っていないことを確認する。
+   USB直接接続を選ぶ場合はMAVProxyも終了し、USBが未使用であることを確認する。
 3. DISARMのまま手動でMANUALにし、前方100cm以内を空けて下記コマンドを実行する。
 4. `ARMED HOLD TEST active`、`mode=0 armed=False fault=none stop_latched=False`
    を確認する。初期表示だけでは受信確認にならないため、少なくとも数秒待ち、

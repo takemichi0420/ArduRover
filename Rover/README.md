@@ -7,15 +7,29 @@ SITL (ArduRover) と Web ベース GCS の最小構成です。
 - `backend`: FastAPI + pymavlink
 - `frontend`: React + Vite + Leaflet
 
+### 実機のMAVLinkポート割り当て
+
+| 接続先 | UDP宛先 | 受信設定 |
+|---|---|---|
+| LiDAR監視Python | Pi内 `127.0.0.1:14551` | `--device udpin:127.0.0.1:14551`（既定） |
+| WebGCS backend | Pi内 `127.0.0.1:14552` | `MAVLINK_CONNECTION=udpin:127.0.0.1:14552`（既定） |
+| Mission Planner | Windows PCのIP:14550 | UDP、14550 |
+
+実機ではMAVProxyのみがUSBを開き、3つのUDP宛先へ中継する。
+同じ受信ポートに複数プログラムを接続しない。
+起動例と既存backendサービスの移行方法は
+[LiDAR手順書](script/lidar_safety_python.md#mavproxy経由の接続)を参照。
+以下のSITL例はbackend向け。実機MAVProxyと同時に同じポートへ送らないこと。
+
 ## 1. SITL 起動
 
 `sim_vehicle.py` を起動します。
 
 ```bash
-sim_vehicle.py -v Rover -f rover-skid -w --console --map --out=127.0.0.1:14551 -L Kawachi
+sim_vehicle.py -v Rover -f rover-skid -w --console --map --out=127.0.0.1:14552 -L Kawachi
 ```
 
-ずれや混線を避けるため、SITLは `--out=127.0.0.1:14551` のように専用ポートを指定してください。  
+ずれや混線を避けるため、SITLは `--out=127.0.0.1:14552` のように専用ポートを指定してください。
 バックエンドは同じポートを `MAVLINK_CONNECTION` で受信します。
 
 SITLの起動座標を固定したい場合は `--location`（または `-L`）を指定してください。  
@@ -29,7 +43,7 @@ Python 3.11 以上を使用します。
 cd workshop/Rover/backend
 ./setup_venv.sh
 source rvenv/bin/activate
-MAVLINK_CONNECTION="udpin:127.0.0.1:14551" uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+MAVLINK_CONNECTION="udpin:127.0.0.1:14552" uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 Pi上でネットワーク優先制御も使う場合:
