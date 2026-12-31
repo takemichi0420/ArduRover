@@ -304,8 +304,90 @@ class ArmedHoldTests(unittest.TestCase):
             monitor.tick(now, send)
         send.assert_called_once()
         self.assertTrue(monitor.latched)
-        with self.assertRaisesRegex(safety.SafetyError, "overridden"):
-            monitor.receive(heartbeat(armed=True), 10)
+        monitor.receive(distance(200), 9.9)
+        monitor.receive(heartbeat(armed=True), 10)
+        monitor.tick(10, send)
+        self.assertFalse(monitor.confirmed)
+        self.assertFalse(monitor.latched)
+        send.assert_called_once()
+
+    def test_repeated_hold_resume_cycles_stop_again(self):
+        for mode in (0, 3):
+            monitor = self.monitor(mode)
+            send = Mock()
+            for cycle in range(4):
+                now = cycle * 2 + 0.2
+                monitor.receive(heartbeat(mode, armed=True), now)
+                monitor.receive(distance(58), now)
+                monitor.tick(now, send)
+                self.assertEqual(send.call_count, cycle + 1)
+                monitor.receive(heartbeat(4, armed=True), now + 0.1)
+                monitor.receive(distance(200), now + 0.2)
+                monitor.tick(now + 0.2, send)
+                self.assertTrue(monitor.latched)
+                self.assertTrue(monitor.confirmed)
+                monitor.receive(heartbeat(mode, armed=True), now + 0.3)
+                monitor.tick(now + 0.3, send)
+                self.assertFalse(monitor.latched)
+                self.assertEqual(monitor.attempts, 0)
+                self.assertEqual(send.call_count, cycle + 1)
+            self.assertEqual([c.args for c in send.call_args_list], [(0,)] * 4)
+
+    def test_resume_rechecks_obstacle_invalid_and_stale_data_immediately(self):
+        for sample in (distance(58), distance(0), None):
+            monitor = self.monitor()
+            send = Mock()
+            monitor.receive(distance(58), 0.2)
+            monitor.tick(0.2, send)
+            monitor.receive(heartbeat(4, armed=True), 0.3)
+            if sample is not None:
+                monitor.receive(sample, 1.0)
+            monitor.receive(heartbeat(armed=True), 1.1)
+            monitor.tick(1.1, send)
+            self.assertEqual(send.call_count, 2)
+            self.assertTrue(monitor.latched)
+            monitor.tick(1.2, send)
+            self.assertEqual(send.call_count, 2)
+
+    def test_manual_heartbeat_without_hold_confirmation_does_not_reset(self):
+        monitor = self.monitor()
+        send = Mock()
+        monitor.receive(distance(58), 0.2)
+        monitor.tick(0.2, send)
+        monitor.receive(message("COMMAND_ACK", command=176, result=0), 0.3)
+        monitor.receive(heartbeat(4, armed=True, system=2), 0.4)
+        for now in (0.5, 1.0):
+            monitor.receive(heartbeat(armed=True), now)
+            monitor.receive(distance(200), now)
+            monitor.tick(now, send)
+        self.assertTrue(monitor.latched)
+        self.assertFalse(monitor.confirmed)
+        self.assertEqual(monitor.attempts, 1)
+        send.assert_called_once()
+
+    def test_unmonitored_override_still_terminates(self):
+        for mode in (6, 10, 15):
+            monitor = self.monitor()
+            monitor.receive(distance(58), 0.2)
+            monitor.tick(0.2, Mock())
+            monitor.receive(heartbeat(4, armed=True), 0.3)
+            with self.assertRaisesRegex(safety.SafetyError, "overridden"):
+                monitor.receive(heartbeat(mode, armed=True), 0.4)
+
+    def test_runtime_two_cycles_only_send_hold_not_manual_or_arm(self):
+        connection = Mock()
+        connection.recv_match.side_effect = [
+            heartbeat(), heartbeat(armed=True), distance(58),
+            heartbeat(4, armed=True), distance(200), heartbeat(armed=True),
+            distance(58), heartbeat(4, armed=True), KeyboardInterrupt(),
+        ]
+        with self.assertRaises(KeyboardInterrupt):
+            safety.run(connection, safety.parse_args(["--armed-hold-test"]),
+                       clock=lambda: 0)
+        self.assertEqual([c.args for c in connection.mav.command_long_send.call_args_list], [
+            (1, 1, 511, 0, 132, 100000, 0, 0, 0, 0, 0),
+            (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0),
+            (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0)])
 
     def test_heartbeat_loss_blocks_commands(self):
         monitor = self.monitor()

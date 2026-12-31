@@ -68,7 +68,18 @@ class Monitor:
                     LOG.warning("HOLD confirmed by target HEARTBEAT")
                 self.confirmed = True
             elif self.confirmed:
-                raise SafetyError("HOLD was overridden; test terminated, inspect vehicle")
+                if self.armed_hold_test and self.mode in (MANUAL, STEERING):
+                    # The FC reports the mode, not who requested it. A return to
+                    # a monitored mode starts a new stop cycle; never change mode
+                    # back ourselves or discard the latest distance/receive time.
+                    self.latched = False
+                    self.confirmed = False
+                    self.attempts = 0
+                    self.last_send = None
+                    LOG.warning("Monitoring resumed after HOLD -> mode %d; "
+                                "checking current sensor state", self.mode)
+                else:
+                    raise SafetyError("HOLD was overridden; test terminated, inspect vehicle")
         elif kind == "DISTANCE_SENSOR" and msg.id == 10 and msg.orientation == 0:
             self.last_distance = now
             lo, hi, distance = msg.min_distance, msg.max_distance, msg.current_distance
@@ -107,7 +118,9 @@ class Monitor:
             return
         if not self.armed_hold_test and self.armed is not False:
             raise SafetyError("DISARM not confirmed")
-        # Three attempts per process, spaced by two seconds. Never reset on clear.
+        # Three attempts per stop cycle, spaced by two seconds. Only a confirmed
+        # HOLD followed by a monitored mode in armed-test permits a fresh cycle.
+        # Never reset on distance clear, DISARM or repeated MANUAL heartbeats.
         if self.last_send is not None and now - self.last_send < 2.0:
             return
         if self.attempts >= 3:
