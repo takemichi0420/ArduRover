@@ -27,7 +27,15 @@ def distance(value=200, **kwargs):
     return message("DISTANCE_SENSOR", **fields)
 
 
-class MonitorTests(unittest.TestCase):
+class OfflineMonitorTests(unittest.TestCase):
+    def setUp(self):
+        # Mocked MAVLink tests must not contend with a real Pi service's lock.
+        lock_patch = patch.object(safety, "acquire_instance_lock", return_value=None)
+        lock_patch.start()
+        self.addCleanup(lock_patch.stop)
+
+
+class MonitorTests(OfflineMonitorTests):
     def test_connection_defaults_to_lidar_udp_and_allows_direct_usb(self):
         for argv, endpoint in (([], "udpin:127.0.0.1:14551"),
                                (["--device", "/dev/ttyACM0"], "/dev/ttyACM0")):
@@ -195,7 +203,7 @@ class MonitorTests(unittest.TestCase):
             connection.close.assert_called_once()
 
 
-class ArmedHoldTests(unittest.TestCase):
+class ArmedHoldTests(OfflineMonitorTests):
     def monitor(self, mode=0):
         monitor = safety.Monitor(1, 1, 0, armed_hold_test=True)
         monitor.receive(heartbeat(mode), 0)
@@ -502,6 +510,93 @@ class SteeringExclusionTests(unittest.TestCase):
             (1, 1, 511, 0, 132, 100000, 0, 0, 0, 0, 0),
             (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0),
             (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0)])
+
+
+class AutostartTests(unittest.TestCase):
+    def test_missing_initial_heartbeat_has_retryable_exit_code(self):
+        connection = Mock()
+        connection.recv_match.return_value = None
+        clock = iter((0, 0, 11)).__next__
+        with self.assertRaises(safety.StartupTimeout):
+            safety.wait_for_target(connection, None, clock)
+        connection.mav.command_long_send.assert_not_called()
+
+    def test_exit_codes_and_cleanup_for_service(self):
+        cases = (
+            (safety.StartupTimeout("FC starting"), 75),
+            (safety.SafetyError("HOLD unconfirmed after 3 attempts"), 2),
+            (safety.SafetyError("Target HEARTBEAT lost"), 2),
+            (OSError("USB disconnected"), 1),
+            (KeyboardInterrupt(), 0),
+        )
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__, expected=expected):
+                connection, lock, mavutil = Mock(), Mock(), Mock()
+                mavutil.mavlink_connection.return_value = connection
+                with patch.dict(sys.modules, {"pymavlink": SimpleNamespace(mavutil=mavutil)}):
+                    with patch.object(safety, "acquire_instance_lock", return_value=lock):
+                        with patch.object(safety, "run", side_effect=error):
+                            self.assertEqual(safety.main(["--armed-hold-test"]), expected)
+                connection.close.assert_called_once()
+                lock.close.assert_called_once()
+                connection.mav.command_long_send.assert_not_called()
+
+    def test_armed_start_is_fatal_and_does_not_retry_or_send_commands(self):
+        connection, mavutil = Mock(), Mock()
+        connection.recv_match.return_value = heartbeat(armed=True)
+        mavutil.mavlink_connection.return_value = connection
+        with patch.dict(sys.modules, {"pymavlink": SimpleNamespace(mavutil=mavutil)}):
+            with patch.object(safety, "acquire_instance_lock", return_value=None):
+                self.assertEqual(safety.main(["--armed-hold-test"]), 2)
+        connection.mav.command_long_send.assert_not_called()
+        connection.close.assert_called_once()
+
+    def test_duplicate_instance_fails_before_opening_mavlink(self):
+        mavutil = Mock()
+        with patch.dict(sys.modules, {"pymavlink": SimpleNamespace(mavutil=mavutil)}):
+            with patch.object(safety, "acquire_instance_lock",
+                              side_effect=safety.SafetyError("Another LiDAR monitor")):
+                self.assertEqual(safety.main([]), 2)
+        mavutil.mavlink_connection.assert_not_called()
+
+    def test_linux_lock_is_nonblocking_and_closes_on_conflict(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=Mock())
+                handle = Mock()
+                if conflict:
+                    fcntl.flock.side_effect = BlockingIOError()
+                with patch.object(safety.sys, "platform", "linux"):
+                    with patch.object(safety, "Path") as paths:
+                        directory = paths.home.return_value.__truediv__.return_value.__truediv__.return_value
+                        directory.__truediv__.return_value.open.return_value = handle
+                        with patch.dict(sys.modules, {"fcntl": fcntl}):
+                            if conflict:
+                                with self.assertRaisesRegex(safety.SafetyError, "Another"):
+                                    safety.acquire_instance_lock()
+                                handle.close.assert_called_once()
+                            else:
+                                self.assertIs(safety.acquire_instance_lock(), handle)
+                                handle.close.assert_not_called()
+                fcntl.flock.assert_called_once_with(handle.fileno.return_value, 6)
+
+    def test_service_uses_control_mode_and_retries_only_startup_timeout(self):
+        from configparser import ConfigParser
+        from pathlib import Path
+        config = ConfigParser(interpolation=None)
+        config.read(Path(__file__).with_name("lidar-safety.service"), encoding="utf-8")
+        service = config["Service"]
+        self.assertEqual(service["User"], "pi")
+        self.assertIn("/home/pi/mavenv/bin/python", service["ExecStart"])
+        self.assertIn("--armed-hold-test", service["ExecStart"])
+        self.assertIn("udpin:127.0.0.1:14551", service["ExecStart"])
+        self.assertNotIn("--dry-run", service["ExecStart"])
+        self.assertEqual(service["Restart"], "no")
+        self.assertEqual(service["RestartForceExitStatus"], "75")
+        self.assertEqual(service["RestartSec"], "5s")
+        self.assertEqual(service["KillSignal"], "SIGINT")
+        self.assertEqual(config["Install"]["WantedBy"], "multi-user.target")
+        self.assertEqual(config["Unit"]["Requires"], "mavproxy.service")
 
 
 if __name__ == "__main__":

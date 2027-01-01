@@ -1,0 +1,25 @@
+[Unit]
+Description=Rover LiDAR MANUAL-only HOLD monitor
+Requires=mavproxy.service
+After=mavproxy.service
+# Existing MAVProxy owns USB; exit 75 retries initial FC discovery only.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/GitHub/workshop
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/mavenv/bin/python -B /home/pi/GitHub/workshop/Rover/script/lidar_safety.py --armed-hold-test --device udpin:127.0.0.1:14551 --target-system 1
+# Retry initial startup only. Do not reset the HOLD retry limit after failure.
+Restart=no
+RestartForceExitStatus=75
+RestartSec=5s
+KillSignal=SIGINT
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

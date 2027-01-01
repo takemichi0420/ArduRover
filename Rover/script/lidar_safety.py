@@ -11,6 +11,8 @@ stopping. No ARM command, throttle override or automatic restart is sent.
 import argparse
 import logging
 import os
+from pathlib import Path
+import sys
 import time
 
 LOG = logging.getLogger("lidar_safety")
@@ -21,6 +23,30 @@ SET_MODE, SET_INTERVAL, DISTANCE_SENSOR = 176, 511, 132
 
 class SafetyError(RuntimeError):
     """Control must stop and the operator must investigate."""
+
+
+class StartupTimeout(SafetyError):
+    """No target yet; systemd may retry while the FC/MAVProxy boots."""
+
+
+def acquire_instance_lock():
+    """Keep Linux manual runs and the service from sharing the UDP receiver."""
+    if sys.platform != "linux":
+        return None
+    import fcntl
+    directory = Path.home() / ".cache" / "rover-lidar-safety"
+    directory.mkdir(parents=True, exist_ok=True)
+    handle = (directory / "monitor.lock").open("a")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        handle.close()
+        raise SafetyError("Another LiDAR monitor is running for this user; "
+                          "stop it before starting a second monitor") from exc
+    except BaseException:
+        handle.close()
+        raise
+    return handle  # Closing releases the lock. Keep the file to avoid inode races.
 
 
 class Monitor:
@@ -159,7 +185,7 @@ def wait_for_target(connection, target_system, clock=time.monotonic):
         msg = connection.recv_match(blocking=True, timeout=0.1)
         if msg is not None and is_target_heartbeat(msg, target_system):
             return msg
-    raise SafetyError("No matching ArduPilot ground-rover HEARTBEAT within 10s")
+    raise StartupTimeout("No matching ArduPilot ground-rover HEARTBEAT within 10s")
 
 
 def run(connection, args, clock=time.monotonic):
@@ -238,7 +264,9 @@ def main(argv=None):
     # Set before importing pymavlink; keep unit tests dependency-free.
     os.environ["MAVLINK20"] = "1"
     connection = None
+    instance_lock = None
     try:
+        instance_lock = acquire_instance_lock()
         from pymavlink import mavutil
         connection = mavutil.mavlink_connection(
             args.device, baud=args.baud, source_system=255, source_component=191,
@@ -247,12 +275,23 @@ def main(argv=None):
     except KeyboardInterrupt:
         LOG.warning("Monitor stopped by operator; no HOLD, DISARM or mode restore sent")
         return 0
+    except StartupTimeout as exc:
+        LOG.warning("Startup waiting: %s; no HOLD command sent", exc)
+        return 75  # The service retries ONLY this startup condition.
+    except SafetyError as exc:
+        LOG.error("Monitor stopped: %s. Operator inspection required; "
+                  "stopping cannot be guaranteed.", exc)
+        return 2
     except Exception as exc:
         LOG.error("Monitor stopped: %s. Stopping cannot be guaranteed.", exc)
         return 1
     finally:
-        if connection is not None:
-            connection.close()
+        try:
+            if connection is not None:
+                connection.close()
+        finally:
+            if instance_lock is not None:
+                instance_lock.close()
     return 0
 
 
