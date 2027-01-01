@@ -56,7 +56,7 @@ class MonitorTests(unittest.TestCase):
                     send = Mock()
                     monitor.receive(distance(value), 0.1)
                     monitor.tick(0.1, send)
-                    self.assertEqual(send.call_count, int(mode in (0, 3) and value <= 100))
+                    self.assertEqual(send.call_count, int(mode == 0 and value <= 100))
 
     def test_default_dry_run_never_sends_even_when_armed(self):
         self.assertFalse(safety.parse_args([]).hold_test)
@@ -221,7 +221,7 @@ class ArmedHoldTests(unittest.TestCase):
         connection.mav.command_long_send.assert_not_called()
 
     def test_obstacle_invalid_and_timeout_while_armed(self):
-        for mode in (0, 3):
+        for mode in (0,):
             for sample in (distance(58), distance(100), distance(0), None):
                 with self.subTest(mode=mode, sample=sample):
                     monitor = self.monitor(mode)
@@ -243,7 +243,7 @@ class ArmedHoldTests(unittest.TestCase):
         send.assert_called_once_with(0)
 
     def test_other_modes_and_sources(self):
-        for mode in (4, 6, 10, 15):
+        for mode in (3, 4, 6, 10, 15):
             monitor = self.monitor(mode)
             monitor.receive(distance(58), 0.2)
             send = Mock()
@@ -312,7 +312,7 @@ class ArmedHoldTests(unittest.TestCase):
         send.assert_called_once()
 
     def test_repeated_hold_resume_cycles_stop_again(self):
-        for mode in (0, 3):
+        for mode in (0,):
             monitor = self.monitor(mode)
             send = Mock()
             for cycle in range(4):
@@ -406,6 +406,102 @@ class ArmedHoldTests(unittest.TestCase):
                     self.assertEqual(safety.main(["--armed-hold-test"]), result)
             connection.close.assert_called_once()
             connection.mav.command_long_send.assert_not_called()
+
+
+class SteeringExclusionTests(unittest.TestCase):
+    def monitor(self, option, mode=0):
+        monitor = safety.Monitor(1, 1, 0, **option)
+        monitor.receive(heartbeat(mode), 0)
+        if option.get("armed_hold_test"):
+            monitor.receive(heartbeat(mode, armed=True), 0.01)
+        return monitor
+
+    def test_steering_never_latches_or_sends_for_any_distance_fault(self):
+        for option in ({}, {"hold_test": True}, {"armed_hold_test": True}):
+            for sample in (distance(58), distance(100), distance(0), None):
+                with self.subTest(option=option, sample=sample):
+                    monitor = self.monitor(option, mode=3)
+                    send = Mock()
+                    if sample is not None:
+                        monitor.receive(sample, 0.1)
+                    monitor.tick(0.6 if sample is None else 0.1, send)
+                    self.assertFalse(monitor.latched)
+                    send.assert_not_called()
+
+    def test_pending_or_confirmed_hold_can_yield_to_steering(self):
+        for option in ({}, {"hold_test": True}, {"armed_hold_test": True}):
+            for confirmed in (False, True):
+                with self.subTest(option=option, confirmed=confirmed):
+                    monitor = self.monitor(option)
+                    send = Mock()
+                    monitor.receive(distance(58), 0.1)
+                    monitor.tick(0.1, send)
+                    if confirmed:
+                        monitor.receive(heartbeat(4, monitor.armed), 0.2)
+                    original_calls = send.call_count
+                    monitor.receive(heartbeat(3, monitor.armed), 0.3)
+                    for now in (0.4, 2.5, 4.6):
+                        monitor.receive(heartbeat(3, monitor.armed), now)
+                        monitor.tick(now, send)
+                    self.assertFalse(monitor.latched)
+                    self.assertFalse(monitor.confirmed)
+                    self.assertEqual(monitor.attempts, 0)
+                    self.assertIsNone(monitor.last_send)
+                    self.assertEqual(send.call_count, original_calls)
+                    self.assertEqual(monitor.last_distance, 0.1)
+
+    def test_return_from_steering_checks_current_data_without_grace(self):
+        for option in ({}, {"hold_test": True}, {"armed_hold_test": True}):
+            for sample in (distance(58), distance(0), distance(200), None):
+                with self.subTest(option=option, sample=sample):
+                    monitor = self.monitor(option, mode=3)
+                    send = Mock()
+                    monitor.receive(distance(200), 0.1)
+                    if sample is not None:
+                        monitor.receive(sample, 1.0)
+                    monitor.receive(heartbeat(0, monitor.armed), 1.1)
+                    monitor.tick(1.1, send)
+                    faulty = sample is None or sample.current_distance <= 100
+                    self.assertEqual(monitor.latched, faulty)
+                    self.assertEqual(send.call_count, int(bool(option) and faulty))
+
+    def test_foreign_steering_heartbeat_cannot_cancel_pending_hold(self):
+        monitor = self.monitor({"armed_hold_test": True})
+        send = Mock()
+        monitor.receive(distance(58), 0.1)
+        monitor.tick(0.1, send)
+        for msg in (heartbeat(3, True, system=2), heartbeat(3, True, component=2)):
+            monitor.receive(msg, 0.2)
+        monitor.receive(heartbeat(0, True), 2.2)
+        monitor.tick(2.2, send)
+        self.assertEqual([c.args for c in send.call_args_list], [(0,), (1,)])
+
+    def test_manual_steering_manual_discards_old_latch_when_clear(self):
+        monitor = self.monitor({"armed_hold_test": True})
+        send = Mock()
+        monitor.receive(distance(58), 0.1)
+        monitor.tick(0.1, send)
+        monitor.receive(heartbeat(3, True), 0.2)
+        monitor.receive(distance(200), 0.3)
+        monitor.receive(heartbeat(0, True), 0.4)
+        monitor.tick(0.4, send)
+        self.assertFalse(monitor.latched)
+        send.assert_called_once()
+
+    def test_runtime_hold_steering_manual_only_sends_hold_in_manual(self):
+        connection = Mock()
+        connection.recv_match.side_effect = [
+            heartbeat(), heartbeat(0, True), distance(58), heartbeat(4, True),
+            heartbeat(3, True), distance(58), distance(0), distance(200),
+            heartbeat(0, True), distance(58), heartbeat(4, True), KeyboardInterrupt(),
+        ]
+        with self.assertRaises(KeyboardInterrupt):
+            safety.run(connection, safety.parse_args(["--armed-hold-test"]),
+                       clock=lambda: 0)
+        self.assertEqual([c.args for c in connection.mav.command_long_send.call_args_list], [
+            (1, 1, 511, 0, 132, 100000, 0, 0, 0, 0, 0),
+            (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0),
+            (1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0)])
 
 
 if __name__ == "__main__":

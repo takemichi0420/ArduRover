@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """LiDAR monitor via MAVProxy UDP 14551 (or explicit USB --device).
+HOLD control is MANUAL-only; STEERING is left to ArduRover avoidance.
 Default: dry-run. --hold-test is DISARM-only.
 --armed-hold-test allows manual arming AFTER starting this monitor DISARMED.
 
@@ -59,27 +60,35 @@ class Monitor:
                     and msg.base_mode & ARMED):
                 raise SafetyError("Start armed HOLD test DISARMED; arm manually later")
             self.last_heartbeat = now
+            previous_mode = self.mode
             self.mode = msg.custom_mode
             self.armed = bool(msg.base_mode & ARMED)
             if self.hold_test and self.armed:
                 raise SafetyError("ARM detected: DISARM-only test terminated")
-            if self.attempts and self.mode == HOLD:
+            if self.mode == STEERING:
+                if previous_mode != STEERING:
+                    # An external mode choice ends our stop cycle, including
+                    # pending retries. Preserve distance data for MANUAL return.
+                    self.reset_stop_cycle()
+                    LOG.info("STEERING: Python HOLD control inactive; "
+                             "obstacle avoidance is handled by ArduRover")
+            elif self.attempts and self.mode == HOLD:
                 if not self.confirmed:
                     LOG.warning("HOLD confirmed by target HEARTBEAT")
                 self.confirmed = True
             elif self.confirmed:
-                if self.armed_hold_test and self.mode in (MANUAL, STEERING):
+                if self.armed_hold_test and self.mode == MANUAL:
                     # The FC reports the mode, not who requested it. A return to
                     # a monitored mode starts a new stop cycle; never change mode
                     # back ourselves or discard the latest distance/receive time.
-                    self.latched = False
-                    self.confirmed = False
-                    self.attempts = 0
-                    self.last_send = None
+                    self.reset_stop_cycle()
                     LOG.warning("Monitoring resumed after HOLD -> mode %d; "
                                 "checking current sensor state", self.mode)
                 else:
                     raise SafetyError("HOLD was overridden; test terminated, inspect vehicle")
+            if previous_mode == STEERING and self.mode == MANUAL:
+                LOG.info("Monitoring resumed after STEERING -> MANUAL; "
+                         "checking current sensor state")
         elif kind == "DISTANCE_SENSOR" and msg.id == 10 and msg.orientation == 0:
             self.last_distance = now
             lo, hi, distance = msg.min_distance, msg.max_distance, msg.current_distance
@@ -93,6 +102,12 @@ class Monitor:
             else:
                 self.distance_fault = None
 
+    def reset_stop_cycle(self):
+        self.latched = False
+        self.confirmed = False
+        self.attempts = 0
+        self.last_send = None
+
     def tick(self, now, send_hold):
         if self.last_heartbeat is None:
             return
@@ -101,7 +116,7 @@ class Monitor:
         reference = self.last_distance if self.last_distance is not None else self.started
         fault = ("distance_timeout" if now - reference >= self.timeout
                  else self.distance_fault)
-        if self.mode in (MANUAL, STEERING) and fault:
+        if self.mode == MANUAL and fault:
             self.latched = True
         status = (self.mode, self.armed, fault, self.latched)
         if status != self.last_status:
@@ -112,14 +127,14 @@ class Monitor:
         if (not self.control_enabled or not self.latched or self.confirmed
                 or self.mode == HOLD):
             return
-        if self.mode not in (MANUAL, STEERING):
+        if self.mode != MANUAL:
             if self.attempts:
-                raise SafetyError("Mode left MANUAL/STEERING before HOLD confirmation")
+                raise SafetyError("Mode left MANUAL before HOLD confirmation")
             return
         if not self.armed_hold_test and self.armed is not False:
             raise SafetyError("DISARM not confirmed")
-        # Three attempts per stop cycle, spaced by two seconds. Only a confirmed
-        # HOLD followed by a monitored mode in armed-test permits a fresh cycle.
+        # Three attempts per stop cycle, spaced by two seconds. A confirmed HOLD
+        # -> MANUAL in armed-test, or an external move to STEERING, ends a cycle.
         # Never reset on distance clear, DISARM or repeated MANUAL heartbeats.
         if self.last_send is not None and now - self.last_send < 2.0:
             return
@@ -159,7 +174,7 @@ def run(connection, args, clock=time.monotonic):
     monitor.receive(hb, started)  # Both control tests must start DISARMED.
     if args.armed_hold_test:
         LOG.warning("ARMED HOLD TEST active: manual ARM allowed; "
-                    "HOLD commands enabled in MANUAL/STEERING; "
+                    "HOLD commands enabled in MANUAL only; "
                     "Ctrl+C does NOT stop motors or DISARM")
 
     def command(number, confirmation, *params):

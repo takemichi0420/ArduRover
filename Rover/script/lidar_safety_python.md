@@ -1,6 +1,6 @@
 # Python版 LiDAR安全監視（DISARM試験・車輪を浮かせたARM試験用）
 
-対象構成は Pixhawk 2.4.8 / ArduRover 4.7.1、Pi Zero 2 W / Raspbian 13
+対象構成は Pixhawk 2.4.8 / ArduRover 4.7.3（ユーザーが更新済み）、Pi Zero 2 W / Raspbian 13
 （trixie）、TF-Luna。既存Lua版・パラメータファイル・FC本体は変更しない。
 
 ## 動作
@@ -22,18 +22,28 @@
   無効データとして即座に停止判断。signal_quality=0は品質不明として許容する。
   covariance=255も「不明」であり、それだけでは停止しない。
   Lua版と違い、最大距離を超えた値も保守的に無効扱いとする。
-- MANUAL=0、STEERING=3でのみ停止判断を保持し、HOLD=4を要求する。
+- MANUAL=0でのみ停止判断を保持し、HOLD=4を要求する。
   停止判断は障害物除去だけでは解除しない。
+- STEERING=3では距離受信・異常ログだけを継続し、PythonはHOLDを要求しない。
+  障害物停止はArduRover標準機能とFCの設定に任せる。Pythonはその設定を変更しない。
+  AUTO/GUIDEDもPythonのHOLD制御対象外。標準の障害物停止はHOLDへの切替ではなく、
+  障害物除去後に操縦指令やミッションに従って走行を再開する場合がある。
+  標準機能の有効設定・センサー状態は別途FC側で確認する。
 - HOLD要求はコマンド176、同じ停止処理内で2秒間隔・最大3回。
   ACK受領だけでは成功とせず、対象HEARTBEATのcustom_mode=4で確認する。
   最後の要求から2秒経っても未確認ならエラー終了する。
 - HOLD中はモード変更を送信しない。`--armed-hold-test` では、HOLD確認後に
-  対象FCがMANUAL/STEERINGへ戻ったことをHEARTBEATで確認すると監視を再開する。
+  対象FCがMANUALへ戻ったことをHEARTBEATで確認すると監視を再開する。
   停止保持と要求回数をリセットし、最新の距離・受信時刻を使って即時再判定する。
   障害物・無効値・途絶が残っていれば、待機猶予を設けず再びHOLDを要求する。
   新しい停止処理の初回要求は直ちに送信し、その再送は2秒間隔・最大3回とする。
   ARM/DISARM変化・障害物除去・MANUAL継続だけでは回数をリセットしない。
-  `--hold-test` でのHOLD解除、または対象外モードへの解除は従来どおりエラー終了する。
+  STEERINGへの外部切替は例外として、HOLD確認前・確認後ともエラー終了しない。
+  停止保持・送信回数・未確認の再送を解除して待機し、MANUALへ戻れば最新データで
+  再判定する（Dry-run・DISARM限定試験でも同じ）。既に送ったコマンドは取り消せず、
+  切替をHEARTBEATで観測するまでの通信遅延もある。
+  `--hold-test` でのHOLDからMANUALへの直接解除、またはHOLDから
+  STEERING/MANUAL以外への解除は従来どおりエラー終了する。
   外部操作による再発進を阻止するインターロックではない。
 - HEARTBEATが3秒以上途絶した場合やUSB例外ではエラー終了。自動再接続はしない。
   Ctrl+Cを含む終了時に接続を閉じる。自動ARM・自動再発進・モード復元はしない。
@@ -41,7 +51,7 @@
   `--hold-test` は起動時・実行中ともDISARM必須。ARMを検出すると終了する。
   `--armed-hold-test` はDISARMで起動後、手動ARMしても監視を継続する。
   起動時にすでにARM済みならコマンドを送らずエラー終了する。
-  3モードのオプションは同時指定不可。ARM対応もMANUAL/STEERINGのみ制御する。
+  3モードのオプションは同時指定不可。ARM対応もMANUALのみ制御する。
   ARM前の障害物・途絶・無効値でもHOLD要求するため、異常があればARMせず調査する。
 
 **Piの電源断、フリーズ、USB通信断に対する停止はPythonだけでは保証できない。**
@@ -96,7 +106,7 @@ python Rover/script/lidar_safety.py --dry-run
 `--device udpin:127.0.0.1:14551` を明示しても同じ。
 この経路でも10Hz受信、DISARMでのHOLD切替、CPU負荷・温度を確認してからARM試験へ進む。
 MAVProxy停止時にもHOLD送信は保証できない。旧版の中継通信・HOLD切替はユーザー確認済み。
-今回のMANUAL復帰後の連続監視は、中継経由を含め実機未検証。
+今回のMANUAL限定化・STEERING待機/復帰は、中継経由を含め実機未検証。
 
 ### 既存backendサービスの移行
 
@@ -167,7 +177,7 @@ Dry-run（オプション省略時も同じ、事前にMAVProxyを起動）:
 python Rover/script/lidar_safety.py --dry-run
 ```
 
-DISARMを維持し、MANUALまたはSTEERINGでHOLD制御試験:
+DISARMを維持し、MANUALでHOLD制御試験:
 
 ```bash
 python Rover/script/lidar_safety.py --hold-test
@@ -195,7 +205,7 @@ vcgencmdがない場合は `cat /sys/class/thermal/thermal_zone0/temp`（ミリ�
 ## 車輪を浮かせたARM対応試験
 
 旧版ではユーザーがARM中の車輪空転停止を確認済み。
-今回追加したMANUAL復帰後の連続監視はローカル模擬試験のみで、実機未検証。
+今回のMANUAL限定化・STEERING待機/復帰はローカル模擬試験のみで、実機未検証。
 Piの高温と過去の受信途絶の原因は未解決。冷却と単独USB接続を確認してから実施する。
 
 1. 放熱対策を行い、車輪が接地しないよう車体を固定する。回転部に触れずに
@@ -233,7 +243,7 @@ python Rover/script/lidar_safety.py --armed-hold-test
 5. 状態が正常なら、低スロットルで次の車輪空転・障害物検出試験を行う。
 
 HEARTBEATからは変更元がプロポかMission Plannerかbackendかを判別できないため、
-いずれからのMANUAL/STEERING変更でも再開する。Python自身はMANUALへの変更、
+いずれからのMANUAL変更でも再開する。Python自身はMANUALへの変更、
 ARM、スロットル指示を送らない。障害物除去だけで自動再発進もしない。
 **手動のモード変更は監視が確認するより先にFCで反映される。スロットルが残っていると
 直ちに回転する可能性があるため、HOLD解除前に必ずニュートラルへ戻す。**
@@ -242,6 +252,19 @@ ARM、スロットル指示を送らない。障害物除去だけで自動再�
 
 停止閾値100cm、途絶500msは従来と同じ。
 HOLD要求が失敗したまま終了する場合も、自動DISARMや強制モーター停止は行わない。
+
+## STEERINGとの切替確認
+
+1. DISARM状態で監視を起動し、手動でSTEERINGへ切り替える。
+2. `STEERING: Python HOLD control inactive` を確認する。
+3. 障害物を置いてもPythonから`HOLD requested`が出ないことを確認する。
+   `fault=obstacle`等の距離ログは引き続き表示される。
+4. 障害物を除去してMANUALへ戻し、現在の距離が正常ならHOLD要求が出ないことを確認する。
+5. MANUALで再び障害物を置き、HOLD要求と対象HEARTBEATによる確認を確かめる。
+
+MANUALでHOLD要求中/確認済みからSTEERINGに切り替えた場合も待機へ移る。
+標準機能での車輪停止・障害物除去後の挙動は別途実機で検証する。
+ARM対応試験では、どのモードへ切り替える前もスロットルをニュートラルへ戻す。
 
 ## ローカル検証
 
@@ -253,12 +276,14 @@ git diff --check
 標準ライブラリだけで模擬距離、500ms境界、対象モード、無効値、送信元の除外、
 DISARM制限、HEARTBEAT途絶、送信回数上限、HOLD確認、自動再発進なし、
 MAVLinkコマンド引数、Dry-run、終了時closeを確認する。
+STEERINGでは障害物・無効値・途絶でHOLDを送らないこと、未確認再送の取消、
+HOLD後のSTEERING待機、MANUAL復帰時の即時判定、異なる送信元による解除防止も確認する。
 ARM対応追加では、モード排他、ARM済み起動の拒否、手動ARM後の障害物・無効値・途絶、
 対象外モード/送信元、再送上限、HEARTBEAT確認、ARM/DISARM指示を送らないことも確認する。
 既存版についてはユーザーがPiで模擬試験13件、DISARMのMANUALからHOLDへの切替、
 障害物除去後のHOLD維持を確認済み。受信途絶の報告もあり、原因は未特定。
 ユーザーはARM対応版で、車輪空転中の障害物検出・HOLD切替・実際の車輪停止を確認済み。
-今回追加したMANUAL復帰後の連続監視は模擬試験のみ。繰り返し停止の実機動作、
+今回のMANUAL限定化・STEERING待機/復帰は模擬試験のみ。繰り返し停止の実機動作、
 車輪停止時間、接地走行、長時間信頼性は未検証。
 
 参照仕様:
